@@ -58,9 +58,10 @@ def config(exigir_token=True):
     token = os.environ.get("MATRIX_TOKEN", "").strip()
     if token.lower().startswith("bearer "):
         token = token[7:].strip()
-    modo = (os.environ.get("MATRIX_AUTH", "token").strip() or "token").lower()
+    bruto = os.environ.get("MATRIX_AUTH", "token")
+    modo = bruto.split("#", 1)[0].strip().strip('"').strip("'").strip().lower() or "token"
     if modo not in MODOS_AUTH:
-        sys.exit(f"ERRO: MATRIX_AUTH deve ser um de {', '.join(MODOS_AUTH)}")
+        sys.exit(f"ERRO: MATRIX_AUTH={bruto!r} no .env; use um destes valores: {', '.join(MODOS_AUTH)}")
     login = os.environ.get("MATRIX_LOGIN", "").strip()
     chave = os.environ.get("MATRIX_CHAVE", "").strip()
     if not url:
@@ -74,7 +75,7 @@ def config(exigir_token=True):
     return {
         "url": url, "token": token, "modo": modo, "login": login, "chave": chave,
         "conta": os.environ.get("MATRIX_CONTA", "").strip(),
-        "versao": os.environ.get("MATRIX_API_VERSAO", "v2").strip() or "v2",
+        "versao": os.environ.get("MATRIX_API_VERSAO", "v2").split("#", 1)[0].strip().strip('"').strip("'") or "v2",
     }
 
 
@@ -160,6 +161,9 @@ def contar(dados):
                 c = contar(v)
                 if c:
                     return c
+        vals = list(dados.values())
+        if vals and all(isinstance(v, dict) for v in vals) and "atendimento" not in dados:
+            return len(vals)  # formato da v1: {"0": {...}, "1": {...}}
         return 1 if dados else 0
     return 0
 

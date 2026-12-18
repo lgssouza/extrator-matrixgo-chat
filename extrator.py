@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""
+Extrator de atendimentos do Matrix OMINI (Chatbots & IA) via API pública /exportMulti.
+
+Baixa os dados DIA A DIA e salva o JSON bruto de cada dia em ./dados/raw/<tipo>/AAAA-MM-DD.json.
+É retomável: se cair no meio, rode de novo que ele pula os dias já baixados.
+
+Uso:
+  # 1) teste rápido de um dia (mostra a estrutura da resposta)
+  python extrator.py sondar --data 2026-11-10
+
+  # 2) extração completa
+  python extrator.py extrair --inicio 2022-01-01 --fim 2026-12-18
+
+  # 3) baixar as mídias (imagens, áudios, PDFs) referenciadas nas mensagens
+  python extrator.py midias
+
+Configuração (arquivo .env ou variáveis de ambiente):
+  MATRIX_URL=https://suaempresa.matrixdobrasil.ai   (o mesmo domínio que você usa para acessar)
+  MATRIX_TOKEN=xxxxxxxx                              (Sistema > Configurações > Integrações)
+  MATRIX_CONTA=                                      (opcional: cod_conta; vazio = todas)
+  MATRIX_API_VERSAO=v2                               (v2 ou v1)
+"""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse, unquote
+
+import requests
+
+BASE_DIR = Path(__file__).resolve().parent
+DADOS = Path(os.environ.get("DADOS_DIR", BASE_DIR / "dados"))
+TIPOS_VALIDOS = ["attendance_detail", "chat_base", "transactional_base", "survey", "hsm", "req"]
+
+
+def carregar_env():
+    env = BASE_DIR / ".env"
+    if env.exists():
+        for linha in env.read_text(encoding="utf-8").splitlines():
+            linha = linha.strip()
+            if linha and not linha.startswith("#") and "=" in linha:
+                k, v = linha.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def config():
+    carregar_env()
+    url = os.environ.get("MATRIX_URL", "").rstrip("/")
+    token = os.environ.get("MATRIX_TOKEN", "")
+    if not url or not token:
+        sys.exit("ERRO: defina MATRIX_URL e MATRIX_TOKEN no arquivo .env (veja .env.exemplo)")
+    if not url.startswith("http"):
+        url = "https://" + url
+    return {
+        "url": url,
+        "token": token,
+        "conta": os.environ.get("MATRIX_CONTA", "").strip(),
+        "versao": os.environ.get("MATRIX_API_VERSAO", "v2").strip() or "v2",
+    }
+
+
+def sessao(cfg):
+    s = requests.Session()
+    # A documentação (Postman) usa API Key no cabeçalho "Authorization" com o token puro.
+    s.headers.update({"Authorization": cfg["token"], "Accept": "application/json"})
+    return s
+
+
+def chamar_export(s, cfg, dia_ini, dia_fim, tipo, tentativas=5):
+    url = f"{cfg['url']}/rest/{cfg['versao']}/exportMulti"
+    params = {"dat_inicio": dia_ini, "dat_fim": dia_fim, "tip_exportacao": tipo}
+    if cfg["conta"]:
+        params["cod_conta"] = cfg["conta"]
+    espera = 5
+    for n in range(1, tentativas + 1):
+        try:
+            r = s.get(url, params=params, timeout=300)
+            if r.status_code in (429, 500, 502, 503, 504):
+                raise requests.HTTPError(f"HTTP {r.status_code}")
+            if r.status_code == 401 or r.status_code == 403:
+                sys.exit(f"ERRO de autorização (HTTP {r.status_code}): confira o MATRIX_TOKEN.\n{r.text[:300]}")
+            r.raise_for_status()
+            try:
+                dados = r.json()
+            except ValueError:
+                # resposta não-JSON: guarda como texto para análise
+                return {"_resposta_nao_json": r.text}
+            if isinstance(dados, dict) and str(dados.get("cod_error", "")) not in ("", "0", "None"):
+                msg = dados.get("msg", "")
+                if "autoriza" in str(msg).lower():
+                    sys.exit(f"ERRO: a API respondeu '{msg}'. Confira o token e se o usuário tem permissão.")
+                if "nenhum" in str(msg).lower() or "nao encontrado" in str(msg).lower() or "não encontrado" in str(msg).lower():
+                    return []
+                raise requests.HTTPError(f"API retornou erro: {dados}")
+            return dados
+        except (requests.RequestException, requests.HTTPError) as e:
+            if n == tentativas:
+                raise
+            print(f"   ! falha ({e}); tentando de novo em {espera}s ({n}/{tentativas})")
+            time.sleep(espera)
+            espera = min(espera * 2, 120)
+
+
+def contar(dados):
+    """Tenta contar quantos registros vieram, seja qual for o formato."""
+    if isinstance(dados, list):
+        return len(dados)
+    if isinstance(dados, dict):
+        for k in ("rows", "data", "dados", "result", "results", "atendimentos", "items", "registros"):
+            v = dados.get(k)
+            if isinstance(v, list):
+                return len(v)
+            if isinstance(v, dict):
+                c = contar(v)
+                if c:
+                    return c
+        return 1 if dados else 0
+    return 0
+
+
+def descrever(obj, prefixo="", nivel=0, max_nivel=4):
+    """Imprime a 'forma' do JSON (chaves e tipos), sem despejar o conteúdo."""
+    pad = "  " * nivel
+    if nivel > max_nivel:
+        return
+    if isinstance(obj, dict):
+        for k, v in list(obj.items())[:40]:
+            tipo = type(v).__name__
+            amostra = ""
+            if isinstance(v, (str, int, float)) and v != "":
+                amostra = f" = {str(v)[:50]!r}"
+            print(f"{pad}{k}: {tipo}{amostra}")
+            if isinstance(v, (dict, list)):
+                descrever(v, k, nivel + 1, max_nivel)
+    elif isinstance(obj, list):
+        print(f"{pad}[lista com {len(obj)} itens] primeiro item:")
+        if obj:
+            descrever(obj[0], prefixo, nivel + 1, max_nivel)
+
+
+def cmd_sondar(a):
+    cfg = config()
+    s = sessao(cfg)
+    print(f"Consultando {cfg['url']}/rest/{cfg['versao']}/exportMulti  dia={a.data}  tipo={a.tipo}")
+    dados = chamar_export(s, cfg, a.data, a.data, a.tipo)
+    print(f"\nRegistros aparentes: {contar(dados)}\n\nEstrutura da resposta:")
+    descrever(dados)
+    destino = DADOS / "sondagem.json"
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    destino.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\nResposta completa salva em {destino}")
+
+
+def cmd_extrair(a):
+    cfg = config()
+    s = sessao(cfg)
+    ini = dt.date.fromisoformat(a.inicio)
+    fim = dt.date.fromisoformat(a.fim)
+    total = 0
+    for tipo in a.tipo:
+        pasta = DADOS / "raw" / tipo
+        pasta.mkdir(parents=True, exist_ok=True)
+        dia = ini
+        print(f"\n== Tipo {tipo}: {ini} até {fim} ==")
+        while dia <= fim:
+            arq = pasta / f"{dia.isoformat()}.json"
+            if arq.exists() and not a.refazer:
+                dia += dt.timedelta(days=1)
+                continue
+            d = dia.isoformat()
+            dados = chamar_export(s, cfg, d, d, tipo)
+            n = contar(dados)
+            total += n
+            tmp = arq.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dados, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(arq)  # grava de forma atômica
+            print(f"  {d}: {n} registros")
+            time.sleep(a.pausa)
+            dia += dt.timedelta(days=1)
+    print(f"\nConcluído. {total} registros baixados nesta execução. Arquivos em {DADOS / 'raw'}")
+    print("Próximo passo: python extrator.py midias   e depois   python importar.py")
+
+
+URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
+EXT_MIDIA = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".pdf", ".ogg", ".oga", ".opus", ".mp3",
+             ".m4a", ".wav", ".mp4", ".3gp", ".mov", ".doc", ".docx", ".xls", ".xlsx", ".csv",
+             ".txt", ".zip", ".rar", ".vcf", ".webm", ".amr", ".aac")
+
+
+def achar_urls_midia(obj, cfg_url):
+    """Procura URLs de anexos em qualquer lugar do JSON."""
+    achadas = set()
+
+    def anda(o, chave=""):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                anda(v, k.lower())
+        elif isinstance(o, list):
+            for v in o:
+                anda(v, chave)
+        elif isinstance(o, str) and "http" in o:
+            for u in URL_RE.findall(o):
+                u = u.rstrip(".,);]")
+                caminho = urlparse(u).path.lower()
+                chave_midia = any(x in chave for x in ("anexo", "arquivo", "url", "midia", "media", "file", "imagem", "audio", "video", "documento"))
+                if caminho.endswith(EXT_MIDIA) or chave_midia or (cfg_url and u.startswith(cfg_url)):
+                    achadas.add(u)
+    anda(obj)
+    return achadas
+
+
+def nome_local(url):
+    p = urlparse(url)
+    base = unquote(Path(p.path).name) or "arquivo"
+    base = re.sub(r"[^\w.\- ]", "_", base)[:80]
+    h = hashlib.sha1(url.encode()).hexdigest()[:12]
+    return f"{h}_{base}"
+
+
+def cmd_midias(a):
+    cfg = config()
+    s = sessao(cfg)
+    pasta = DADOS / "midias"
+    pasta.mkdir(parents=True, exist_ok=True)
+    indice_arq = DADOS / "midias_indice.json"
+    indice = json.loads(indice_arq.read_text(encoding="utf-8")) if indice_arq.exists() else {}
+    urls = set()
+    for arq in sorted((DADOS / "raw").rglob("*.json")):
+        urls |= achar_urls_midia(json.loads(arq.read_text(encoding="utf-8")), cfg["url"])
+    pend = [u for u in sorted(urls) if u not in indice]
+    print(f"{len(urls)} URLs de mídia encontradas; {len(pend)} pendentes.")
+    falhas = 0
+    for i, u in enumerate(pend, 1):
+        nome = nome_local(u)
+        try:
+            # só manda o token se a mídia estiver no domínio da própria Matrix
+            headers = None if u.startswith(cfg["url"]) else {"Authorization": None}
+            r = s.get(u, timeout=120, stream=True, headers=headers)
+            r.raise_for_status()
+            with open(pasta / nome, "wb") as f:
+                for bloco in r.iter_content(65536):
+                    f.write(bloco)
+            indice[u] = nome
+        except Exception as e:
+            falhas += 1
+            print(f"  ! {u[:90]} -> {e}")
+        if i % 50 == 0:
+            indice_arq.write_text(json.dumps(indice, ensure_ascii=False), encoding="utf-8")
+            print(f"  {i}/{len(pend)}")
+    indice_arq.write_text(json.dumps(indice, ensure_ascii=False), encoding="utf-8")
+    print(f"Mídias concluídas. Baixadas: {len(indice)}  Falhas nesta rodada: {falhas} (rode de novo para tentar outra vez)")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Backup dos atendimentos Matrix OMINI via API")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s1 = sub.add_parser("sondar", help="consulta 1 dia e mostra a estrutura da resposta")
+    s1.add_argument("--data", required=True, help="AAAA-MM-DD")
+    s1.add_argument("--tipo", default="attendance_detail", choices=TIPOS_VALIDOS)
+    s1.set_defaults(f=cmd_sondar)
+
+    s2 = sub.add_parser("extrair", help="baixa um período, dia a dia")
+    s2.add_argument("--inicio", required=True, help="AAAA-MM-DD")
+    s2.add_argument("--fim", default=dt.date.today().isoformat(), help="AAAA-MM-DD (padrão: hoje)")
+    s2.add_argument("--tipo", nargs="+", default=["attendance_detail"], choices=TIPOS_VALIDOS,
+                    help="um ou mais tipos (padrão: attendance_detail = atendimentos com mensagens e tags)")
+    s2.add_argument("--pausa", type=float, default=1.0, help="segundos entre chamadas (padrão 1)")
+    s2.add_argument("--refazer", action="store_true", help="baixa de novo dias já salvos")
+    s2.set_defaults(f=cmd_extrair)
+
+    s3 = sub.add_parser("midias", help="baixa anexos (imagens, áudios, documentos) citados nas mensagens")
+    s3.set_defaults(f=cmd_midias)
+
+    a = p.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

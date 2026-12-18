@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""
+Lê os JSON brutos baixados pelo extrator (dados/raw/**.json) e monta o banco SQLite
+pesquisável (dados/atendimentos.db), com busca full-text nas mensagens.
+
+A resposta da /exportMulti não tem formato documentado pela Matrix, então o
+normalizador reconhece vários nomes de campo possíveis (os usados nos outros
+endpoints e no webhook da própria Matrix). O registro original sempre fica
+guardado na coluna `raw`, então nada se perde mesmo se algum campo não for mapeado.
+
+Uso:  python importar.py            (recria o banco do zero a partir dos arquivos)
+"""
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+DADOS = Path(os.environ.get("DADOS_DIR", BASE_DIR / "dados"))
+DB = DADOS / "atendimentos.db"
+
+# ---------- nomes de campo conhecidos ----------
+K_ID = ["codigo", "id_atendimento", "codigo_atendimento", "cod_atendimento", "idatendimento", "atendimento_id", "id"]
+K_PROTO = ["protocolo", "numero_protocolo", "num_protocolo", "nr_protocolo"]
+K_INI = ["data_entrada", "dat_entrada", "data_atendimento", "dat_atendimento", "data_inicio", "dat_inicio", "data_criacao", "data"]
+K_FIM = ["data_finalizacao", "dat_finalizacao", "data_termino", "data_fim", "dat_fim", "dat_termino"]
+K_STATUS = ["status", "des_status", "nom_status", "status_atendimento"]
+K_SERV = ["servico", "nom_servico", "des_servico"]
+K_CANAL = ["canal", "tipo_integracao", "nom_canal", "des_canal", "integracao"]
+K_CLASS = ["classificacao", "des_classificacao", "descricao_caminho_completo"]
+K_AGENTE = ["agente", "nom_agente", "atendente", "nome_agente", "nom_atendente"]
+K_CONTATO = ["nome", "contato", "nom_contato", "nome_contato", "cliente", "nom_cliente"]
+K_FONE = ["telefone", "num_telefone", "celular", "fone", "whatsapp", "numero"]
+K_CPF = ["cpf", "num_cpf", "cpf_cnpj", "cpf_informado"]
+K_EMAIL = ["email", "nom_email", "des_email"]
+K_TAGS = ["tags", "tag", "tags_atendimento", "des_tags"]
+K_MSGS = ["mensagens", "messages", "msgs", "historico", "conversa", "chat"]
+
+M_TEXTO = ["mensagem", "descricao_msg", "des_mensagem", "texto", "msg", "conteudo", "body", "text", "message"]
+M_DATA = ["data_mensagem", "data_msg", "dat_mensagem", "dat_msg", "data_envio", "data", "timestamp", "dat_cadastro"]
+M_AUTOR = ["autor", "nom_autor", "remetente", "origem", "from"]
+M_ENTRANTE = ["boleano_entrante", "bol_entrante", "entrante", "is_entrante", "incoming"]
+M_TIPO = ["tipo", "tip_msg", "tipo_mensagem", "tip_mensagem", "type"]
+M_ANEXOS = ["anexos", "anexo", "arquivo", "arquivos", "url", "url_arquivo", "des_url", "midia", "media", "attachments"]
+M_EXTRA = ["transcricao", "resumo", "assunto"]
+
+TIPOS_MSG = {"1": "texto", "2": "imagem", "3": "vídeo", "4": "áudio", "5": "localização", "6": "arquivo",
+             "8": "contato", "9": "link", "10": "HSM", "11": "pedido"}
+
+
+STATUS_COD = {"1": "Aguardando atendimento", "2": "Em atendimento", "3": "Finalizado", "4": "Desconexão em fila",
+              "5": "Cancelado", "6": "Transferido", "7": "Automático", "8": "Abandonado",
+              "9": "Finalizado por inatividade", "10": "Abandono - redirecionado", "11": "Atendimento pendente",
+              "12": "Finalizado por desconexão", "13": "Em pesquisa", "14": "Transferido pendência",
+              "15": "Transferido para automático"}
+
+
+def pega(d, chaves, aceitar_dict=False):
+    if not isinstance(d, dict):
+        return None
+    low = {str(k).lower(): v for k, v in d.items()}
+    for k in chaves:
+        v = low.get(k)
+        if v is None or v == "" or v == []:
+            continue
+        if isinstance(v, dict) and not aceitar_dict:
+            continue
+        if isinstance(v, list) and not aceitar_dict:
+            continue
+        return v
+    return None
+
+
+def texto(v):
+    if v is None:
+        return ""
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return str(v).strip()
+
+
+def nome_de(v):
+    if isinstance(v, dict):
+        return texto(pega(v, ["nome", "nom_agente", "contato", "nom_contato", "login", "name"]))
+    return texto(v)
+
+
+def listas_de_registros(obj):
+    """Encontra a lista de registros dentro da resposta, qualquer que seja o envelope."""
+    if isinstance(obj, list):
+        if obj and all(isinstance(x, dict) for x in obj):
+            return obj
+        return [x for x in obj if isinstance(x, dict)]
+    if isinstance(obj, dict):
+        if any(k in obj for k in ("atendimento", "mensagens")) or pega(obj, K_ID) is not None:
+            return [obj]
+        for k in ("rows", "data", "dados", "result", "results", "atendimentos", "items", "registros", "records"):
+            v = obj.get(k)
+            if isinstance(v, (list, dict)) and v:
+                r = listas_de_registros(v)
+                if r:
+                    return r
+        # dict indexado por id: {"123": {...}, "124": {...}}
+        vals = list(obj.values())
+        if vals and all(isinstance(v, dict) for v in vals):
+            return vals
+    return []
+
+
+def normalizar_msg(m, ordem):
+    if not isinstance(m, dict):
+        return {"ordem": ordem, "data": "", "autor": "", "entrante": None, "tipo": "", "texto": texto(m), "anexos": [], "raw": texto(m)}
+    t = texto(pega(m, M_TEXTO))
+    extras = [texto(m.get(k)) for k in M_EXTRA if texto(m.get(k))]
+    anexos_raw = pega(m, M_ANEXOS, aceitar_dict=True)
+    anexos = []
+    if isinstance(anexos_raw, list):
+        for x in anexos_raw:
+            if isinstance(x, dict):
+                u = pega(x, ["url", "link", "arquivo", "caminho", "path", "des_url", "src"])
+                if u:
+                    anexos.append({"url": texto(u), "nome": texto(pega(x, ["nome", "name", "nom_arquivo", "filename"]))})
+            elif x:
+                anexos.append({"url": texto(x), "nome": ""})
+    elif isinstance(anexos_raw, dict):
+        u = pega(anexos_raw, ["url", "link", "arquivo", "caminho", "path", "src"])
+        if u:
+            anexos.append({"url": texto(u), "nome": texto(pega(anexos_raw, ["nome", "name"]))})
+    elif anexos_raw:
+        anexos.append({"url": texto(anexos_raw), "nome": ""})
+
+    autor = nome_de(pega(m, M_AUTOR, aceitar_dict=True))
+    ent = pega(m, M_ENTRANTE)
+    if ent is not None:
+        ent = 1 if str(ent).lower() in ("1", "true", "s", "sim") else 0
+    elif autor.lower() in ("cliente", "contato", "customer"):
+        ent = 1
+    elif autor:
+        ent = 0
+    tipo = texto(pega(m, M_TIPO))
+    tipo = TIPOS_MSG.get(tipo, tipo)
+    full = t
+    if extras:
+        full = (t + "\n" if t else "") + "\n".join(extras)
+    return {"ordem": ordem, "data": texto(pega(m, M_DATA)), "autor": autor, "entrante": ent,
+            "tipo": tipo, "texto": full, "anexos": anexos, "raw": json.dumps(m, ensure_ascii=False)}
+
+
+def normalizar(reg, origem):
+    # junta sub-objetos comuns no mesmo nível (formato do webhook da Matrix)
+    plano = dict(reg)
+    at = reg.get("atendimento") if isinstance(reg.get("atendimento"), dict) else {}
+    plano.update(at)
+    cliente = reg.get("cliente") if isinstance(reg.get("cliente"), dict) else (
+        reg.get("contato") if isinstance(reg.get("contato"), dict) else {})
+    atendente = reg.get("atendente") if isinstance(reg.get("atendente"), dict) else (
+        reg.get("agente") if isinstance(reg.get("agente"), dict) else {})
+
+    msgs_raw = pega(reg, K_MSGS, aceitar_dict=True) or pega(at, K_MSGS, aceitar_dict=True) or []
+    if isinstance(msgs_raw, dict):
+        msgs_raw = list(msgs_raw.values())
+    if isinstance(msgs_raw, str):
+        try:
+            msgs_raw = json.loads(msgs_raw)
+        except ValueError:
+            msgs_raw = [msgs_raw]
+
+    tags = pega(plano, K_TAGS, aceitar_dict=True)
+    if isinstance(tags, list):
+        tags = ", ".join(nome_de(t) for t in tags)
+
+    return {
+        "id": texto(pega(at, K_ID) or pega(reg, K_ID)),
+        "protocolo": texto(pega(plano, K_PROTO)),
+        "data_inicio": texto(pega(plano, K_INI)),
+        "data_fim": texto(pega(plano, K_FIM)),
+        "status": STATUS_COD.get(texto(pega(plano, K_STATUS)), texto(pega(plano, K_STATUS))),
+        "servico": texto(pega(plano, K_SERV)),
+        "canal": texto(pega(plano, K_CANAL)),
+        "classificacao": texto(pega(plano, K_CLASS)),
+        "agente": nome_de(atendente) or nome_de(pega(plano, K_AGENTE)),
+        "contato": nome_de(cliente) or nome_de(pega(plano, K_CONTATO)),
+        "telefone": texto(pega(cliente, K_FONE) or pega(plano, K_FONE)),
+        "cpf": texto(pega(cliente, K_CPF) or pega(plano, K_CPF)),
+        "email": texto(pega(cliente, K_EMAIL) or pega(plano, K_EMAIL)),
+        "tags": texto(tags),
+        "origem": origem,
+        "mensagens": [normalizar_msg(m, i) for i, m in enumerate(msgs_raw or [])],
+        "raw": json.dumps(reg, ensure_ascii=False),
+    }
+
+
+def parece_linha_de_mensagem(reg):
+    """Formato 'uma linha por mensagem' (sem lista de mensagens, mas com texto)."""
+    return pega(reg, K_MSGS, aceitar_dict=True) is None and pega(reg, M_TEXTO) is not None
+
+
+ESQUEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE atendimentos(
+  id TEXT PRIMARY KEY, protocolo TEXT, data_inicio TEXT, data_fim TEXT, status TEXT,
+  servico TEXT, canal TEXT, classificacao TEXT, agente TEXT, contato TEXT, telefone TEXT,
+  cpf TEXT, email TEXT, tags TEXT, qtd_msgs INTEGER, origem TEXT, raw TEXT);
+CREATE TABLE mensagens(
+  id INTEGER PRIMARY KEY, atendimento_id TEXT, ordem INTEGER, data TEXT, autor TEXT,
+  entrante INTEGER, tipo TEXT, texto TEXT, anexos TEXT, raw TEXT);
+CREATE INDEX ix_msg_at ON mensagens(atendimento_id, ordem);
+CREATE INDEX ix_at_data ON atendimentos(data_inicio);
+CREATE INDEX ix_at_fone ON atendimentos(telefone);
+CREATE INDEX ix_at_proto ON atendimentos(protocolo);
+CREATE VIRTUAL TABLE mensagens_fts USING fts5(texto, content='mensagens', content_rowid='id',
+  tokenize="unicode61 remove_diacritics 2");
+CREATE VIRTUAL TABLE atendimentos_fts USING fts5(id UNINDEXED, protocolo, contato, telefone, cpf, email,
+  agente, servico, tags, classificacao, tokenize="unicode61 remove_diacritics 2");
+CREATE TABLE meta(chave TEXT PRIMARY KEY, valor TEXT);
+"""
+
+
+def importar():
+    raw_dir = DADOS / "raw"
+    arquivos = sorted(raw_dir.rglob("*.json")) if raw_dir.exists() else []
+    if not arquivos:
+        sys.exit(f"Nenhum arquivo em {raw_dir}. Rode o extrator primeiro.")
+    tmp = DB.with_suffix(".db.novo")
+    if tmp.exists():
+        tmp.unlink()
+    con = sqlite3.connect(tmp)
+    con.executescript(ESQUEMA)
+
+    atend = {}  # id -> registro normalizado (mescla se o mesmo atendimento aparecer em mais de um arquivo/tipo)
+    sem_id = 0
+    ignorados = 0
+    for arq in arquivos:
+        origem = f"{arq.parent.name}/{arq.name}"
+        try:
+            obj = json.loads(arq.read_text(encoding="utf-8"))
+        except ValueError:
+            print(f"  ! JSON inválido: {arq}")
+            continue
+        registros = listas_de_registros(obj)
+        if not registros and obj not in ([], {}, None):
+            ignorados += 1
+        linhas_msg = {}
+        for reg in registros:
+            if parece_linha_de_mensagem(reg):
+                rid = texto(pega(reg, K_ID)) or f"sem-id-{arq.stem}"
+                linhas_msg.setdefault(rid, []).append(reg)
+                continue
+            n = normalizar(reg, origem)
+            if not n["id"]:
+                sem_id += 1
+                n["id"] = n["protocolo"] or f"sem-id-{arq.stem}-{sem_id}"
+            mesclar(atend, n)
+        # agrupa formato "uma linha por mensagem"
+        for rid, linhas in linhas_msg.items():
+            base = normalizar(linhas[0], origem)
+            base["id"] = rid
+            base["mensagens"] = [normalizar_msg(l, i) for i, l in enumerate(linhas)]
+            mesclar(atend, base)
+
+    for n in atend.values():
+        msgs = n["mensagens"]
+        if not n["data_inicio"] and msgs:
+            n["data_inicio"] = msgs[0]["data"]
+        con.execute("INSERT INTO atendimentos VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (n["id"], n["protocolo"], n["data_inicio"], n["data_fim"], n["status"], n["servico"],
+                     n["canal"], n["classificacao"], n["agente"], n["contato"], so_digitos_ou(n["telefone"]),
+                     n["cpf"], n["email"], n["tags"], len(msgs), n["origem"], n["raw"]))
+        con.execute("INSERT INTO atendimentos_fts VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (n["id"], n["protocolo"], n["contato"], n["telefone"], n["cpf"], n["email"],
+                     n["agente"], n["servico"], n["tags"], n["classificacao"]))
+        for m in msgs:
+            con.execute("INSERT INTO mensagens(atendimento_id,ordem,data,autor,entrante,tipo,texto,anexos,raw) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (n["id"], m["ordem"], m["data"], m["autor"], m["entrante"], m["tipo"], m["texto"],
+                         json.dumps(m["anexos"], ensure_ascii=False), m["raw"]))
+    con.execute("INSERT INTO mensagens_fts(mensagens_fts) VALUES('rebuild')")
+    import datetime
+    con.execute("INSERT INTO meta VALUES('importado_em', ?)", (datetime.datetime.now().isoformat(timespec="seconds"),))
+    con.commit()
+    tot_at = con.execute("SELECT count(*) FROM atendimentos").fetchone()[0]
+    tot_msg = con.execute("SELECT count(*) FROM mensagens").fetchone()[0]
+    periodo = con.execute("SELECT min(data_inicio), max(data_inicio) FROM atendimentos").fetchone()
+    sem_msg = con.execute("SELECT count(*) FROM atendimentos WHERE qtd_msgs=0").fetchone()[0]
+    con.close()
+    tmp.replace(DB)
+    for suf in ("-wal", "-shm"):
+        p = Path(str(tmp) + suf)
+        if p.exists():
+            p.unlink()
+    print(f"Banco gerado: {DB}")
+    print(f"  {tot_at} atendimentos, {tot_msg} mensagens, período {periodo[0]} a {periodo[1]}")
+    if sem_msg:
+        print(f"  Atenção: {sem_msg} atendimentos ficaram sem mensagens (confira se o tipo extraído foi attendance_detail).")
+    if sem_id:
+        print(f"  Atenção: {sem_id} registros sem código de atendimento identificável (usado protocolo/sequencial).")
+    if ignorados:
+        print(f"  Atenção: {ignorados} arquivos com conteúdo em formato não reconhecido — rode 'python extrator.py sondar' e revise.")
+
+
+def so_digitos_ou(v):
+    d = "".join(c for c in v if c.isdigit())
+    return d or v
+
+
+def mesclar(atend, n):
+    atual = atend.get(n["id"])
+    if not atual:
+        atend[n["id"]] = n
+        return
+    for k, v in n.items():
+        if k == "mensagens":
+            if len(v) > len(atual["mensagens"]):
+                atual["mensagens"] = v
+        elif not atual.get(k) and v:
+            atual[k] = v
+
+
+if __name__ == "__main__":
+    importar()

@@ -1,0 +1,42 @@
+services:
+  # Site de busca
+  web:
+    build: .
+    image: extrator-matrixgo-chat
+    container_name: matrix-historico
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./dados:/app/dados
+    ports:
+      - "${PORTA_LOCAL:-127.0.0.1:8000}:8000"
+
+  # Extrator: roda sob demanda -> docker compose run --rm extrator <comando>
+  extrator:
+    image: extrator-matrixgo-chat
+    build: .
+    profiles: ["ferramentas"]
+    env_file: .env
+    volumes:
+      - ./dados:/app/dados
+
+  # HTTPS automático (Let's Encrypt). Ative com: docker compose --profile https up -d
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    environment:
+      - DOMINIO=${DOMINIO:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+
+volumes:
+  caddy_data:
+  caddy_config:

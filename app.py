@@ -276,9 +276,11 @@ def atendimento(aid):
             local = idx.get(u)
             nome = x.get("nome") or (u.rsplit("/", 1)[-1] if u else "anexo")
             ext = nome.rsplit(".", 1)[-1].lower() if "." in nome else ""
+            tp = x.get("tipo", "")
             anexos.append({"href": url_for("midia", nome=local) if local else u, "nome": nome, "local": bool(local),
-                           "img": ext in ("jpg", "jpeg", "png", "gif", "webp"),
-                           "audio": ext in ("ogg", "oga", "opus", "mp3", "m4a", "wav", "aac", "amr")})
+                           "img": tp == "imagem" or ext in ("jpg", "jpeg", "png", "gif", "webp"),
+                           "audio": tp == "áudio" or ext in ("ogg", "oga", "opus", "mp3", "m4a", "wav", "aac", "amr"),
+                           "video": tp == "vídeo" or ext in ("mp4", "3gp", "mov", "webm")})
         msgs.append({**dict(m), "anexos_l": anexos})
     outros = []
     if a["telefone"]:
@@ -379,7 +381,8 @@ TPL_ATEND = """<p class="noprint"><a href="javascript:history.back()">← voltar
 <div class="b {{cls}}"><div class="h">{{m.autor or ('Cliente' if m.entrante==1 else '')}}{% if m.tipo and m.tipo not in ['texto','TEXTO'] %} · <span class="mut">{{m.tipo}}</span>{% endif %}</div>
 {% if m.texto %}<div>{{m.texto|destacar(q)}}</div>{% endif %}
 {% for x in m.anexos_l %}{% if x.img %}<a href="{{x.href}}" target="_blank"><img src="{{x.href}}" alt="{{x.nome}}" loading="lazy"></a>
-{% elif x.audio %}<audio controls preload="none" src="{{x.href}}"></audio>{% endif %}
+{% elif x.audio %}<audio controls preload="none" src="{{x.href}}"></audio>
+{% elif x.video %}<video controls preload="none" src="{{x.href}}" style="max-width:300px;display:block"></video>{% endif %}
 <a class="ax" href="{{x.href}}" target="_blank" rel="noopener">📎 {{x.nome}}{% if not x.local %} <span class="mut">(link original Matrix)</span>{% endif %}</a>{% endfor %}
 <div class="d">{{m.data|data}}</div></div>{% else %}<p class="mut">Nenhuma mensagem neste registro.</p>{% endfor %}</div>
 {% if outros %}<div class="card noprint" style="margin-top:16px"><b>Outros atendimentos deste telefone</b><table>{% for o in outros %}

@@ -316,9 +316,16 @@ def achar_urls_midia(obj, cfg_url):
     return achadas
 
 
+def limpar_url(u):
+    """https://dominio/../public/x -> https://dominio/public/x (a Matrix grava assim)."""
+    import posixpath
+    p = urlparse(u)
+    return p._replace(path=posixpath.normpath(p.path.replace("/../", "/")) if p.path else p.path).geturl()
+
+
 def nome_local(url):
     p = urlparse(url)
-    base = unquote(Path(p.path).name) or "arquivo"
+    base = unquote(Path(urlparse(limpar_url(url)).path).name) or "arquivo"
     base = re.sub(r"[^\w.\- ]", "_", base)[:80]
     h = hashlib.sha1(url.encode()).hexdigest()[:12]
     return f"{h}_{base}"
@@ -342,7 +349,7 @@ def cmd_midias(a):
         try:
             # só manda o token se a mídia estiver no domínio da própria Matrix
             headers = None if u.startswith(cfg["url"]) else {"Authorization": None}
-            r = s.get(u, timeout=120, stream=True, headers=headers)
+            r = s.get(limpar_url(u), timeout=120, stream=True, headers=headers)
             r.raise_for_status()
             with open(pasta / nome, "wb") as f:
                 for bloco in r.iter_content(65536):

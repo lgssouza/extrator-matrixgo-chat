@@ -11,6 +11,9 @@ guardado na coluna `raw`, então nada se perde mesmo se algum campo não for map
 Uso:  python importar.py            (recria o banco do zero a partir dos arquivos)
 """
 import json
+import posixpath
+import re
+from urllib.parse import unquote, urlparse
 import os
 import sqlite3
 import sys
@@ -21,11 +24,11 @@ DADOS = Path(os.environ.get("DADOS_DIR", BASE_DIR / "dados"))
 DB = DADOS / "atendimentos.db"
 
 # ---------- nomes de campo conhecidos ----------
-K_ID = ["codigo", "id_atendimento", "codigo_atendimento", "cod_atendimento", "idatendimento", "atendimento_id", "id"]
+K_ID = ["cod_atendimento", "id_atendimento", "codigo_atendimento", "codigo", "idatendimento", "atendimento_id", "id"]
 K_PROTO = ["protocolo", "numero_protocolo", "num_protocolo", "nr_protocolo"]
 K_INI = ["data_entrada", "dat_entrada", "data_atendimento", "dat_atendimento", "data_inicio", "dat_inicio", "data_criacao", "data"]
 K_FIM = ["data_finalizacao", "dat_finalizacao", "data_termino", "data_fim", "dat_fim", "dat_termino"]
-K_STATUS = ["status", "des_status", "nom_status", "status_atendimento"]
+K_STATUS = ["ds_status", "status", "des_status", "nom_status", "status_atendimento"]
 K_SERV = ["servico", "nom_servico", "des_servico"]
 K_CANAL = ["canal", "tipo_integracao", "nom_canal", "des_canal", "integracao"]
 K_CLASS = ["classificacao", "des_classificacao", "descricao_caminho_completo"]
@@ -108,6 +111,53 @@ def listas_de_registros(obj):
     return []
 
 
+EMOJI_RE = re.compile(r"##([0-9a-fA-F]{4,6})##")
+URL_SOLTA_RE = re.compile(r"^\s*(https?://\S+)\s*$", re.I)
+NOME_ATENDENTE_RE = re.compile(r"^\*([^*\n]{2,80})\*\s*\n")
+TIPOS_MIDIA = {"imagem", "vídeo", "áudio", "arquivo"}
+
+
+def emojis(t):
+    """A Matrix grava emojis como ##1f64f##; converte de volta para o caractere."""
+    def troca(m):
+        try:
+            return chr(int(m.group(1), 16))
+        except (ValueError, OverflowError):
+            return m.group(0)
+    return EMOJI_RE.sub(troca, t or "")
+
+
+def limpar_url(u):
+    """https://dominio/../public/x -> https://dominio/public/x"""
+    p = urlparse(u)
+    caminho = posixpath.normpath(p.path.replace("/../", "/")) if p.path else p.path
+    return p._replace(path=caminho).geturl()
+
+
+def eh_mensagem(m):
+    """Descarta entradas que só carregam metadados (ex.: {"intent": ..., "cod_atendente": null})."""
+    if not isinstance(m, dict):
+        return bool(texto(m))
+    return pega(m, M_TEXTO) is not None or pega(m, M_DATA) is not None or bool(pega(m, M_ANEXOS, aceitar_dict=True))
+
+
+def lista_de_mensagens(v):
+    if isinstance(v, dict):
+        def chave(k):
+            try:
+                return (0, int(k))
+            except (TypeError, ValueError):
+                return (1, str(k))
+        v = [v[k] for k in sorted(v, key=chave)]
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+            return lista_de_mensagens(v)
+        except ValueError:
+            v = [v]
+    return [m for m in (v or []) if eh_mensagem(m)]
+
+
 def normalizar_msg(m, ordem):
     if not isinstance(m, dict):
         return {"ordem": ordem, "data": "", "autor": "", "entrante": None, "tipo": "", "texto": texto(m), "anexos": [], "raw": texto(m)}
@@ -130,16 +180,31 @@ def normalizar_msg(m, ordem):
     elif anexos_raw:
         anexos.append({"url": texto(anexos_raw), "nome": ""})
 
+    tipo = texto(pega(m, M_TIPO))
+    tipo = TIPOS_MSG.get(tipo, tipo)
+    # anexo que vem como URL no próprio texto da mensagem (formato da Matrix)
+    mu = URL_SOLTA_RE.match(t)
+    if mu and (tipo in TIPOS_MIDIA or not anexos):
+        u = mu.group(1)
+        anexos.append({"url": u, "nome": unquote(Path(urlparse(limpar_url(u)).path).name)})
+        t = ""
+    for a in anexos:
+        a.setdefault("tipo", tipo if tipo in TIPOS_MIDIA else "")
+    t = emojis(t)
+
     autor = nome_de(pega(m, M_AUTOR, aceitar_dict=True))
+    papel = autor
+    mn = NOME_ATENDENTE_RE.match(t)
+    if mn and autor.lower() in ("atendente", "agente", ""):
+        autor = mn.group(1).strip()
+        t = t[mn.end():]
     ent = pega(m, M_ENTRANTE)
     if ent is not None:
         ent = 1 if str(ent).lower() in ("1", "true", "s", "sim") else 0
-    elif autor.lower() in ("cliente", "contato", "customer"):
+    elif papel.lower() in ("cliente", "contato", "customer"):
         ent = 1
-    elif autor:
+    elif papel:
         ent = 0
-    tipo = texto(pega(m, M_TIPO))
-    tipo = TIPOS_MSG.get(tipo, tipo)
     full = t
     if extras:
         full = (t + "\n" if t else "") + "\n".join(extras)
@@ -157,14 +222,7 @@ def normalizar(reg, origem):
     atendente = reg.get("atendente") if isinstance(reg.get("atendente"), dict) else (
         reg.get("agente") if isinstance(reg.get("agente"), dict) else {})
 
-    msgs_raw = pega(reg, K_MSGS, aceitar_dict=True) or pega(at, K_MSGS, aceitar_dict=True) or []
-    if isinstance(msgs_raw, dict):
-        msgs_raw = list(msgs_raw.values())
-    if isinstance(msgs_raw, str):
-        try:
-            msgs_raw = json.loads(msgs_raw)
-        except ValueError:
-            msgs_raw = [msgs_raw]
+    msgs_raw = lista_de_mensagens(pega(reg, K_MSGS, aceitar_dict=True) or pega(at, K_MSGS, aceitar_dict=True) or [])
 
     tags = pega(plano, K_TAGS, aceitar_dict=True)
     if isinstance(tags, list):

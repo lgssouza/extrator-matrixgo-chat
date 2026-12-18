@@ -49,26 +49,61 @@ def carregar_env():
                 os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
-def config():
+MODOS_AUTH = ("token", "bearer", "jwt", "jwt_bearer")
+
+
+def config(exigir_token=True):
     carregar_env()
     url = os.environ.get("MATRIX_URL", "").rstrip("/")
-    token = os.environ.get("MATRIX_TOKEN", "")
-    if not url or not token:
-        sys.exit("ERRO: defina MATRIX_URL e MATRIX_TOKEN no arquivo .env (veja .env.exemplo)")
+    token = os.environ.get("MATRIX_TOKEN", "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    modo = (os.environ.get("MATRIX_AUTH", "token").strip() or "token").lower()
+    if modo not in MODOS_AUTH:
+        sys.exit(f"ERRO: MATRIX_AUTH deve ser um de {', '.join(MODOS_AUTH)}")
+    login = os.environ.get("MATRIX_LOGIN", "").strip()
+    chave = os.environ.get("MATRIX_CHAVE", "").strip()
+    if not url:
+        sys.exit("ERRO: defina MATRIX_URL no arquivo .env (veja .env.exemplo)")
+    if modo.startswith("jwt") and not (login and chave):
+        sys.exit("ERRO: MATRIX_AUTH=jwt exige MATRIX_LOGIN e MATRIX_CHAVE no .env")
+    if exigir_token and not modo.startswith("jwt") and not token:
+        sys.exit("ERRO: defina MATRIX_TOKEN no arquivo .env (veja .env.exemplo)")
     if not url.startswith("http"):
         url = "https://" + url
     return {
-        "url": url,
-        "token": token,
+        "url": url, "token": token, "modo": modo, "login": login, "chave": chave,
         "conta": os.environ.get("MATRIX_CONTA", "").strip(),
         "versao": os.environ.get("MATRIX_API_VERSAO", "v2").strip() or "v2",
     }
 
 
+def obter_jwt(cfg):
+    """Autentica em /rest/v2/authuser (login + chave) e devolve o token temporário."""
+    r = requests.post(f"{cfg['url']}/rest/v2/authuser", json={"login": cfg["login"], "chave": cfg["chave"]},
+                      headers={"Accept": "application/json"}, timeout=60)
+    try:
+        d = r.json()
+    except ValueError:
+        sys.exit(f"ERRO no authuser (HTTP {r.status_code}): {r.text[:300]}")
+    tok = (d.get("result") or {}).get("token") if isinstance(d, dict) else None
+    if not tok:
+        sys.exit(f"ERRO no authuser: {str(d)[:300]}")
+    return tok
+
+
+def valor_auth(cfg):
+    if cfg["modo"] == "token":
+        return cfg["token"]
+    if cfg["modo"] == "bearer":
+        return "Bearer " + cfg["token"]
+    jwt = obter_jwt(cfg)
+    return jwt if cfg["modo"] == "jwt" else "Bearer " + jwt
+
+
 def sessao(cfg):
     s = requests.Session()
-    # A documentação (Postman) usa API Key no cabeçalho "Authorization" com o token puro.
-    s.headers.update({"Authorization": cfg["token"], "Accept": "application/json"})
+    s.headers.update({"Authorization": valor_auth(cfg), "Accept": "application/json"})
     return s
 
 
@@ -83,8 +118,13 @@ def chamar_export(s, cfg, dia_ini, dia_fim, tipo, tentativas=5):
             r = s.get(url, params=params, timeout=300)
             if r.status_code in (429, 500, 502, 503, 504):
                 raise requests.HTTPError(f"HTTP {r.status_code}")
-            if r.status_code == 401 or r.status_code == 403:
-                sys.exit(f"ERRO de autorização (HTTP {r.status_code}): confira o MATRIX_TOKEN.\n{r.text[:300]}")
+            if r.status_code in (401, 403):
+                if cfg["modo"].startswith("jwt") and n < tentativas:
+                    # token temporário expirou: autentica de novo
+                    s.headers["Authorization"] = valor_auth(cfg)
+                    continue
+                sys.exit(f"ERRO de autorização (HTTP {r.status_code}).\n{r.text[:300]}\n"
+                         "Rode 'python extrator.py diagnosticar' para testar as formas de autenticação.")
             r.raise_for_status()
             try:
                 dados = r.json()
@@ -187,6 +227,63 @@ def cmd_extrair(a):
     print("Próximo passo: python extrator.py midias   e depois   python importar.py")
 
 
+def cmd_diagnosticar(a):
+    """Testa as combinações de versão da API e formato de autenticação e diz qual funciona."""
+    cfg = config(exigir_token=False)
+    print(f"Domínio: {cfg['url']}")
+    # 1) redirecionamento apaga o cabeçalho Authorization
+    try:
+        r = requests.get(f"{cfg['url']}/rest/v2/exportMulti", allow_redirects=False, timeout=30)
+        if r.status_code in (301, 302, 303, 307, 308):
+            print(f"\n!! O domínio redireciona para: {r.headers.get('Location')}")
+            print("   Redirecionamentos descartam o token. Coloque em MATRIX_URL o endereço final (só o domínio).")
+    except requests.RequestException as e:
+        sys.exit(f"Não consegui acessar {cfg['url']}: {e}")
+
+    tentativas = []
+    if cfg["token"]:
+        tentativas += [("token", "token puro", cfg["token"]), ("bearer", "Bearer + token", "Bearer " + cfg["token"])]
+    if cfg["login"] and cfg["chave"]:
+        try:
+            jwt = obter_jwt(cfg)
+            print("authuser (login + chave): OK, token temporário obtido")
+            tentativas += [("jwt", "token do authuser", jwt), ("jwt_bearer", "Bearer + token do authuser", "Bearer " + jwt)]
+        except SystemExit as e:
+            print(f"authuser (login + chave): falhou -> {e}")
+    else:
+        print("(MATRIX_LOGIN/MATRIX_CHAVE não preenchidos: pulando teste do authuser)")
+    if not tentativas:
+        sys.exit("Preencha MATRIX_TOKEN ou MATRIX_LOGIN + MATRIX_CHAVE no .env")
+
+    params = {"dat_inicio": a.data, "dat_fim": a.data, "tip_exportacao": "attendance_detail"}
+    if cfg["conta"]:
+        params["cod_conta"] = cfg["conta"]
+    ok = None
+    print(f"\nTestando exportMulti em {a.data}:")
+    for versao in ("v2", "v1"):
+        for modo, desc, valor in tentativas:
+            try:
+                r = requests.get(f"{cfg['url']}/rest/{versao}/exportMulti", params=params, timeout=120,
+                                 allow_redirects=False, headers={"Authorization": valor, "Accept": "application/json"})
+                corpo = r.text[:120].replace("\n", " ")
+            except requests.RequestException as e:
+                print(f"  {versao} | {desc:28} -> erro de conexão: {e}")
+                continue
+            autorizado = r.status_code == 200 and "autoriza" not in corpo.lower()
+            print(f"  {versao} | {desc:28} -> HTTP {r.status_code}  {'OK' if autorizado else ''}  {corpo}")
+            if autorizado and not ok:
+                ok = (versao, modo)
+    if ok:
+        print(f"\nFUNCIONOU. Coloque no .env:\n  MATRIX_API_VERSAO={ok[0]}\n  MATRIX_AUTH={ok[1]}")
+        print("Depois rode o 'sondar' de novo.")
+    else:
+        print("\nNenhuma combinação foi aceita. Confira:")
+        print(" - o token é o de Sistema > Configurações > Integrações, copiado inteiro e sem espaços;")
+        print(" - MATRIX_URL é o mesmo domínio em que você acessa a plataforma;")
+        print(" - se a API pedir cod_conta, preencha MATRIX_CONTA;")
+        print(" - teste com MATRIX_LOGIN e MATRIX_CHAVE (usuário de integração) para o authuser.")
+
+
 URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.I)
 EXT_MIDIA = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".pdf", ".ogg", ".oga", ".opus", ".mp3",
              ".m4a", ".wav", ".mp4", ".3gp", ".mov", ".doc", ".docx", ".xls", ".xlsx", ".csv",
@@ -274,6 +371,10 @@ def main():
     s2.add_argument("--pausa", type=float, default=1.0, help="segundos entre chamadas (padrão 1)")
     s2.add_argument("--refazer", action="store_true", help="baixa de novo dias já salvos")
     s2.set_defaults(f=cmd_extrair)
+
+    s0 = sub.add_parser("diagnosticar", help="testa versões da API e formas de autenticação")
+    s0.add_argument("--data", default=(dt.date.today() - dt.timedelta(days=3)).isoformat(), help="AAAA-MM-DD")
+    s0.set_defaults(f=cmd_diagnosticar)
 
     s3 = sub.add_parser("midias", help="baixa anexos (imagens, áudios, documentos) citados nas mensagens")
     s3.set_defaults(f=cmd_midias)

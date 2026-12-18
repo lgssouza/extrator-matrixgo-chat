@@ -35,7 +35,11 @@ docker compose run --rm extrator sondar --data 2026-12-10
 ```
 O comando mostra a estrutura da resposta e grava `dados/sondagem.json`. A Matrix não documenta o formato de retorno do exportMulti, então confira se aparecem as mensagens, o telefone e o protocolo.
 - Se der erro de conta, preencha `MATRIX_CONTA`.
-- Se o v2 não responder, use `MATRIX_API_VERSAO=v1`.
+- Se der **erro de autorização** ("Faltando autorizacao" / "sem autorizacao"), rode o diagnóstico:
+  ```bash
+  docker compose run --rm extrator diagnosticar
+  ```
+  Ele testa v2/v1, token puro, `Bearer` e o login pelo `/rest/v2/authuser` (preencha `MATRIX_LOGIN` e `MATRIX_CHAVE` para esse teste). No fim, diz o que colocar em `MATRIX_API_VERSAO` e `MATRIX_AUTH`.
 
 ### 3. Extrair tudo (antes de cancelar)
 ```bash

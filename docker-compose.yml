@@ -17,6 +17,8 @@ services:
     build: .
     profiles: ["ferramentas"]
     env_file: .env
+    healthcheck:
+      disable: true   # o healthcheck é do site; o extrator não abre porta
     volumes:
       - ./dados:/app/dados
 

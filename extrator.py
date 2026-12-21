@@ -75,6 +75,7 @@ def config(exigir_token=True):
     return {
         "url": url, "token": token, "modo": modo, "login": login, "chave": chave,
         "conta": os.environ.get("MATRIX_CONTA", "").strip(),
+        "timeout": int((os.environ.get("MATRIX_TIMEOUT", "600").split("#", 1)[0].strip() or "600")),
         "versao": os.environ.get("MATRIX_API_VERSAO", "v2").split("#", 1)[0].strip().strip('"').strip("'") or "v2",
     }
 
@@ -108,7 +109,7 @@ def sessao(cfg):
     return s
 
 
-def chamar_export(s, cfg, dia_ini, dia_fim, tipo, tentativas=5):
+def chamar_export(s, cfg, dia_ini, dia_fim, tipo, tentativas=6, timeout=None):
     url = f"{cfg['url']}/rest/{cfg['versao']}/exportMulti"
     params = {"dat_inicio": dia_ini, "dat_fim": dia_fim, "tip_exportacao": tipo}
     if cfg["conta"]:
@@ -116,7 +117,7 @@ def chamar_export(s, cfg, dia_ini, dia_fim, tipo, tentativas=5):
     espera = 5
     for n in range(1, tentativas + 1):
         try:
-            r = s.get(url, params=params, timeout=300)
+            r = s.get(url, params=params, timeout=(30, timeout or cfg["timeout"]))
             if r.status_code in (429, 500, 502, 503, 504):
                 raise requests.HTTPError(f"HTTP {r.status_code}")
             if r.status_code in (401, 403):
@@ -145,7 +146,7 @@ def chamar_export(s, cfg, dia_ini, dia_fim, tipo, tentativas=5):
                 raise
             print(f"   ! falha ({e}); tentando de novo em {espera}s ({n}/{tentativas})")
             time.sleep(espera)
-            espera = min(espera * 2, 120)
+            espera = min(espera * 2, 300)
 
 
 def contar(dados):
@@ -201,32 +202,70 @@ def cmd_sondar(a):
     print(f"\nResposta completa salva em {destino}")
 
 
+def baixar_dia(s, cfg, pasta, d, tipo, timeout=None, aviso="será tentado de novo no fim"):
+    """Baixa e grava um dia. Devolve o nº de registros, ou None se a Matrix não respondeu."""
+    try:
+        dados = chamar_export(s, cfg, d, d, tipo, timeout=timeout)
+    except (requests.RequestException, requests.HTTPError) as e:
+        print(f"  {d}: FALHOU ({str(e)[:140]}) -> {aviso}")
+        return None
+    arq = pasta / f"{d}.json"
+    tmp = arq.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dados, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(arq)  # grava de forma atômica
+    n = contar(dados)
+    print(f"  {d}: {n} registros")
+    return n
+
+
 def cmd_extrair(a):
     cfg = config()
     s = sessao(cfg)
     ini = dt.date.fromisoformat(a.inicio)
     fim = dt.date.fromisoformat(a.fim)
     total = 0
+    falhas_arq = DADOS / "dias_com_falha.txt"
+    falhas = []
     for tipo in a.tipo:
         pasta = DADOS / "raw" / tipo
         pasta.mkdir(parents=True, exist_ok=True)
         dia = ini
         print(f"\n== Tipo {tipo}: {ini} até {fim} ==")
         while dia <= fim:
-            arq = pasta / f"{dia.isoformat()}.json"
-            if arq.exists() and not a.refazer:
-                dia += dt.timedelta(days=1)
-                continue
             d = dia.isoformat()
-            dados = chamar_export(s, cfg, d, d, tipo)
-            n = contar(dados)
-            total += n
-            tmp = arq.with_suffix(".tmp")
-            tmp.write_text(json.dumps(dados, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(arq)  # grava de forma atômica
-            print(f"  {d}: {n} registros")
-            time.sleep(a.pausa)
             dia += dt.timedelta(days=1)
+            if (pasta / f"{d}.json").exists() and not a.refazer:
+                continue
+            n = baixar_dia(s, cfg, pasta, d, tipo)
+            if n is None:
+                falhas.append((tipo, d))
+            else:
+                total += n
+            time.sleep(a.pausa)
+
+    # segunda chance para os dias que falharam, com o dobro de tempo de espera
+    if falhas:
+        print(f"\n== Tentando de novo {len(falhas)} dia(s) que falharam (espera de {cfg['timeout'] * 2}s) ==")
+        time.sleep(60)
+        s = sessao(cfg)
+        restantes = []
+        for tipo, d in falhas:
+            n = baixar_dia(s, cfg, DADOS / "raw" / tipo, d, tipo, timeout=cfg["timeout"] * 2, aviso="falhou de novo")
+            if n is None:
+                restantes.append((tipo, d))
+            else:
+                total += n
+            time.sleep(a.pausa)
+        falhas = restantes
+
+    if falhas:
+        falhas_arq.write_text("\n".join(f"{t} {d}" for t, d in falhas) + "\n", encoding="utf-8")
+        print(f"\nATENÇÃO: {len(falhas)} dia(s) não foram baixados (lista em {falhas_arq}):")
+        for t, d in falhas:
+            print(f"   {d}")
+        print("Rode o mesmo comando de novo mais tarde: só esses dias serão tentados.")
+    elif falhas_arq.exists():
+        falhas_arq.unlink()
     print(f"\nConcluído. {total} registros baixados nesta execução. Arquivos em {DADOS / 'raw'}")
     print("Próximo passo: python extrator.py midias   e depois   python importar.py")
 

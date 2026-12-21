@@ -485,6 +485,7 @@ def cmd_midias(a):
     pend = [u for u in sorted(urls) if u not in indice]
     print(f"{len(urls)} URLs de mídia encontradas; {len(pend)} pendentes.")
     falhas = 0
+    lista_falhas = []
     for i, u in enumerate(pend, 1):
         nome = nome_local(u)
         try:
@@ -498,11 +499,24 @@ def cmd_midias(a):
             indice[u] = nome
         except Exception as e:
             falhas += 1
-            print(f"  ! {u[:90]} -> {e}")
+            cod = getattr(getattr(e, "response", None), "status_code", "") or type(e).__name__
+            lista_falhas.append(f"{cod}\t{urlparse(u).netloc}\t{u}")
+            print(f"  ! {u[:90]} -> {str(e)[:160]}")
         if i % 50 == 0:
             indice_arq.write_text(json.dumps(indice, ensure_ascii=False), encoding="utf-8")
             print(f"  {i}/{len(pend)}")
     indice_arq.write_text(json.dumps(indice, ensure_ascii=False), encoding="utf-8")
+    falhas_arq = DADOS / "midias_falhas.txt"
+    if lista_falhas:
+        falhas_arq.write_text("\n".join(lista_falhas) + "\n", encoding="utf-8")
+        from collections import Counter
+        resumo = Counter((l.split("\t")[1], l.split("\t")[0]) for l in lista_falhas)
+        print("Falhas por endereço e motivo:")
+        for (host, cod), qtd in resumo.most_common(15):
+            print(f"   {qtd:6}  {host}  ({cod})")
+        print(f"Lista completa em {falhas_arq}")
+    elif falhas_arq.exists():
+        falhas_arq.unlink()
     print(f"Mídias concluídas. Baixadas: {len(indice)}  Falhas nesta rodada: {falhas} (rode de novo para tentar outra vez)")
 
 

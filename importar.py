@@ -247,7 +247,7 @@ def normalizar(reg, origem):
         "tags": texto(tags),
         "origem": origem,
         "mensagens": [normalizar_msg(m, i) for i, m in enumerate(msgs_raw or [])],
-        "raw": json.dumps(reg, ensure_ascii=False),
+        "raw": json.dumps({k: v for k, v in reg.items() if k not in K_MSGS}, ensure_ascii=False),
     }
 
 
@@ -277,21 +277,57 @@ CREATE TABLE meta(chave TEXT PRIMARY KEY, valor TEXT);
 """
 
 
+INSERT_AT = "INSERT INTO atendimentos VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+INSERT_MSG = ("INSERT INTO mensagens(atendimento_id,ordem,data,autor,entrante,tipo,texto,anexos,raw) "
+              "VALUES(?,?,?,?,?,?,?,?,?)")
+CAMPOS = ["protocolo", "data_inicio", "data_fim", "status", "servico", "canal", "classificacao",
+          "agente", "contato", "telefone", "cpf", "email", "tags"]
+
+
+def gravar(con, n):
+    """Grava um atendimento já normalizado. Se o código já existe (mesmo atendimento vindo em
+    outro arquivo), completa os campos vazios e fica com a versão que tem mais mensagens."""
+    msgs = n["mensagens"]
+    if not n["data_inicio"] and msgs:
+        n["data_inicio"] = msgs[0]["data"]
+    n["telefone"] = so_digitos_ou(n["telefone"])
+    atual = con.execute("SELECT qtd_msgs FROM atendimentos WHERE id=?", (n["id"],)).fetchone()
+    if atual is None:
+        con.execute(INSERT_AT, (n["id"], *[n[c] for c in CAMPOS], len(msgs), n["origem"], n["raw"]))
+        trocar_msgs = True
+    else:
+        sets = ", ".join(f"{c}=COALESCE(NULLIF({c},''), ?)" for c in CAMPOS)
+        con.execute(f"UPDATE atendimentos SET {sets} WHERE id=?", (*[n[c] for c in CAMPOS], n["id"]))
+        trocar_msgs = len(msgs) > (atual[0] or 0)
+        if trocar_msgs:
+            con.execute("DELETE FROM mensagens WHERE atendimento_id=?", (n["id"],))
+            con.execute("UPDATE atendimentos SET qtd_msgs=?, raw=?, origem=? WHERE id=?",
+                        (len(msgs), n["raw"], n["origem"], n["id"]))
+    if trocar_msgs:
+        con.executemany(INSERT_MSG, [(n["id"], m["ordem"], m["data"], m["autor"], m["entrante"], m["tipo"],
+                                      m["texto"], json.dumps(m["anexos"], ensure_ascii=False), "")
+                                     for m in msgs])
+
+
 def importar():
     raw_dir = DADOS / "raw"
     arquivos = sorted(raw_dir.rglob("*.json")) if raw_dir.exists() else []
     if not arquivos:
         sys.exit(f"Nenhum arquivo em {raw_dir}. Rode o extrator primeiro.")
     tmp = DB.with_suffix(".db.novo")
-    if tmp.exists():
-        tmp.unlink()
+    for suf in ("", "-wal", "-shm"):
+        p = Path(str(tmp) + suf)
+        if p.exists():
+            p.unlink()
     con = sqlite3.connect(tmp)
     con.executescript(ESQUEMA)
+    con.execute("PRAGMA synchronous=OFF")
+    con.execute("PRAGMA cache_size=-65536")  # ~64 MB
 
-    atend = {}  # id -> registro normalizado (mescla se o mesmo atendimento aparecer em mais de um arquivo/tipo)
     sem_id = 0
     ignorados = 0
-    for arq in arquivos:
+    # processa um arquivo (um dia) por vez: a memória usada não cresce com o tamanho do histórico
+    for i, arq in enumerate(arquivos, 1):
         origem = f"{arq.parent.name}/{arq.name}"
         try:
             obj = json.loads(arq.read_text(encoding="utf-8"))
@@ -311,29 +347,20 @@ def importar():
             if not n["id"]:
                 sem_id += 1
                 n["id"] = n["protocolo"] or f"sem-id-{arq.stem}-{sem_id}"
-            mesclar(atend, n)
-        # agrupa formato "uma linha por mensagem"
+            gravar(con, n)
         for rid, linhas in linhas_msg.items():
             base = normalizar(linhas[0], origem)
             base["id"] = rid
-            base["mensagens"] = [normalizar_msg(l, i) for i, l in enumerate(linhas)]
-            mesclar(atend, base)
+            base["mensagens"] = [normalizar_msg(l, k) for k, l in enumerate(linhas)]
+            gravar(con, base)
+        del obj, registros, linhas_msg
+        con.commit()
+        if i % 100 == 0 or i == len(arquivos):
+            print(f"  {i}/{len(arquivos)} arquivos importados ({arq.stem})", flush=True)
 
-    for n in atend.values():
-        msgs = n["mensagens"]
-        if not n["data_inicio"] and msgs:
-            n["data_inicio"] = msgs[0]["data"]
-        con.execute("INSERT INTO atendimentos VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (n["id"], n["protocolo"], n["data_inicio"], n["data_fim"], n["status"], n["servico"],
-                     n["canal"], n["classificacao"], n["agente"], n["contato"], so_digitos_ou(n["telefone"]),
-                     n["cpf"], n["email"], n["tags"], len(msgs), n["origem"], n["raw"]))
-        con.execute("INSERT INTO atendimentos_fts VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (n["id"], n["protocolo"], n["contato"], n["telefone"], n["cpf"], n["email"],
-                     n["agente"], n["servico"], n["tags"], n["classificacao"]))
-        for m in msgs:
-            con.execute("INSERT INTO mensagens(atendimento_id,ordem,data,autor,entrante,tipo,texto,anexos,raw) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (n["id"], m["ordem"], m["data"], m["autor"], m["entrante"], m["tipo"], m["texto"],
-                         json.dumps(m["anexos"], ensure_ascii=False), m["raw"]))
+    print("  montando índices de busca...", flush=True)
+    con.execute("INSERT INTO atendimentos_fts SELECT id, protocolo, contato, telefone, cpf, email, "
+                "agente, servico, tags, classificacao FROM atendimentos")
     con.execute("INSERT INTO mensagens_fts(mensagens_fts) VALUES('rebuild')")
     import datetime
     con.execute("INSERT INTO meta VALUES('importado_em', ?)", (datetime.datetime.now().isoformat(timespec="seconds"),))
@@ -342,10 +369,11 @@ def importar():
     tot_msg = con.execute("SELECT count(*) FROM mensagens").fetchone()[0]
     periodo = con.execute("SELECT min(data_inicio), max(data_inicio) FROM atendimentos").fetchone()
     sem_msg = con.execute("SELECT count(*) FROM atendimentos WHERE qtd_msgs=0").fetchone()[0]
+    con.execute("PRAGMA journal_mode=DELETE")
     con.close()
     tmp.replace(DB)
     for suf in ("-wal", "-shm"):
-        p = Path(str(tmp) + suf)
+        p = Path(str(DB) + suf)
         if p.exists():
             p.unlink()
     print(f"Banco gerado: {DB}")
@@ -363,7 +391,7 @@ def so_digitos_ou(v):
     return d or v
 
 
-def mesclar(atend, n):
+def mesclar(atend, n):  # (não usado mais; mantido por compatibilidade)
     atual = atend.get(n["id"])
     if not atual:
         atend[n["id"]] = n

@@ -326,6 +326,7 @@ def importar():
 
     sem_id = 0
     ignorados = 0
+    fragmentos = 0
     # processa um arquivo (um dia) por vez: a memória usada não cresce com o tamanho do histórico
     for i, arq in enumerate(arquivos, 1):
         origem = f"{arq.parent.name}/{arq.name}"
@@ -344,6 +345,10 @@ def importar():
                 linhas_msg.setdefault(rid, []).append(reg)
                 continue
             n = normalizar(reg, origem)
+            if not n["id"] and not n["protocolo"] and not n["mensagens"] and not n["contato"] and not n["telefone"]:
+                # fragmento que a API devolve só com a intenção do bot ({"mensagens": {"15": {"intent": ...}}})
+                fragmentos += 1
+                continue
             if not n["id"]:
                 sem_id += 1
                 n["id"] = n["protocolo"] or f"sem-id-{arq.stem}-{sem_id}"
@@ -378,8 +383,10 @@ def importar():
             p.unlink()
     print(f"Banco gerado: {DB}")
     print(f"  {tot_at} atendimentos, {tot_msg} mensagens, período {periodo[0]} a {periodo[1]}")
+    if fragmentos:
+        print(f"  {fragmentos} fragmentos vazios da API ignorados (só traziam a intenção do bot, sem atendimento).")
     if sem_msg:
-        print(f"  Atenção: {sem_msg} atendimentos ficaram sem mensagens (confira se o tipo extraído foi attendance_detail).")
+        print(f"  Obs.: {sem_msg} atendimentos sem mensagens de texto (ligações de voz e pernas de transferência são normais aqui).")
     if sem_id:
         print(f"  Atenção: {sem_id} registros sem código de atendimento identificável (usado protocolo/sequencial).")
     if ignorados:

@@ -114,6 +114,8 @@ def listas_de_registros(obj):
 EMOJI_RE = re.compile(r"##([0-9a-fA-F]{4,6})##")
 URL_SOLTA_RE = re.compile(r"^\s*(https?://\S+)\s*$", re.I)
 NOME_ATENDENTE_RE = re.compile(r"^\*([^*\n]{2,80})\*\s*\n")
+TIPOS_NOME = {"texto": "texto", "imagem": "imagem", "image": "imagem", "audio": "áudio", "áudio": "áudio",
+              "video": "vídeo", "vídeo": "vídeo", "arquivo": "arquivo", "documento": "arquivo", "file": "arquivo"}
 TIPOS_MIDIA = {"imagem", "vídeo", "áudio", "arquivo"}
 
 
@@ -181,7 +183,7 @@ def normalizar_msg(m, ordem):
         anexos.append({"url": texto(anexos_raw), "nome": ""})
 
     tipo = texto(pega(m, M_TIPO))
-    tipo = TIPOS_MSG.get(tipo, tipo)
+    tipo = TIPOS_MSG.get(tipo, TIPOS_NOME.get(tipo.lower(), tipo))
     # anexo que vem como URL no próprio texto da mensagem (formato da Matrix)
     mu = URL_SOLTA_RE.match(t)
     if mu and (tipo in TIPOS_MIDIA or not anexos):
@@ -195,7 +197,7 @@ def normalizar_msg(m, ordem):
     autor = nome_de(pega(m, M_AUTOR, aceitar_dict=True))
     papel = autor
     mn = NOME_ATENDENTE_RE.match(t)
-    if mn and autor.lower() in ("atendente", "agente", ""):
+    if mn and (autor.lower() in ("atendente", "agente", "") or mn.group(1).strip().lower() == autor.lower()):
         autor = mn.group(1).strip()
         t = t[mn.end():]
     ent = pega(m, M_ENTRANTE)

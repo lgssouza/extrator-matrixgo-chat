@@ -11,7 +11,7 @@ cmd="${1:-web}"; [ $# -gt 0 ] && shift
 case "$cmd" in
   web)
     exec gunicorn -w "${WORKERS:-2}" -b 0.0.0.0:8000 --timeout 120 --access-logfile - app:app ;;
-  sondar|diagnosticar|extrair|midias)
+  sondar|diagnosticar|extrair|midias|por-atendimento)
     exec python extrator.py "$cmd" "$@" ;;
   importar)
     exec python importar.py ;;

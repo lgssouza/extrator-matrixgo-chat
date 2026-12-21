@@ -258,6 +258,21 @@ def cmd_extrair(a):
             time.sleep(a.pausa)
         falhas = restantes
 
+    # plano B: dias grandes demais para o exportMulti -> atendimento por atendimento
+    if falhas:
+        print(f"\n== Buscando {len(falhas)} dia(s) atendimento por atendimento ==")
+        restantes = []
+        for tipo, d in falhas:
+            if tipo != "attendance_detail":
+                restantes.append((tipo, d))
+                continue
+            try:
+                total += baixar_dia_por_atendimento(s, cfg, DADOS / "raw" / tipo, d)
+            except Exception as e:
+                print(f"  {d}: FALHOU também por atendimento ({str(e)[:160]})")
+                restantes.append((tipo, d))
+        falhas = restantes
+
     if falhas:
         falhas_arq.write_text("\n".join(f"{t} {d}" for t, d in falhas) + "\n", encoding="utf-8")
         print(f"\nATENÇÃO: {len(falhas)} dia(s) não foram baixados (lista em {falhas_arq}):")
@@ -268,6 +283,93 @@ def cmd_extrair(a):
         falhas_arq.unlink()
     print(f"\nConcluído. {total} registros baixados nesta execução. Arquivos em {DADOS / 'raw'}")
     print("Próximo passo: python extrator.py midias   e depois   python importar.py")
+
+
+def get_json(s, url, params, cfg, tentativas=5):
+    espera = 5
+    for n in range(1, tentativas + 1):
+        try:
+            r = s.get(url, params=params, timeout=(30, 180))
+            if r.status_code in (429, 500, 502, 503, 504):
+                raise requests.HTTPError(f"HTTP {r.status_code}")
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            if n == tentativas:
+                raise
+            print(f"     ! {e}; nova tentativa em {espera}s")
+            time.sleep(espera)
+            espera = min(espera * 2, 120)
+
+
+def baixar_dia_por_atendimento(s, cfg, pasta, d):
+    """Plano B para dias grandes demais para o exportMulti: lista os atendimentos do dia
+    pelo relatório analítico (paginado) e busca cada um com as mensagens."""
+    base = f"{cfg['url']}/rest/v1"
+    ids, linhas, pagina = [], {}, 1
+    while True:
+        params = {"data_inicial": d, "data_final": d, "page": pagina, "limit": 100}
+        if cfg["conta"]:
+            params["id_conta"] = cfg["conta"]
+        resp = get_json(s, f"{base}/relAtAnalitico", params, cfg)
+        rows = resp.get("rows", []) if isinstance(resp, dict) else []
+        for row in rows:
+            aid = str(row.get("id_atendimento") or row.get("cod_atendimento") or "")
+            if aid and aid not in linhas:
+                ids.append(aid)
+                linhas[aid] = row
+        total_pag = int(resp.get("total") or 0) if isinstance(resp, dict) else 0
+        if not rows or pagina >= total_pag:
+            break
+        pagina += 1
+        time.sleep(0.5)
+    print(f"  {d}: {len(ids)} atendimentos no relatório; buscando um por um...")
+    registros = []
+    for i, aid in enumerate(ids, 1):
+        det = get_json(s, f"{base}/atendimento", {"codigo_atendimento": aid}, cfg)
+        if isinstance(det, list):
+            det = det[0] if det else {}
+        if not isinstance(det, dict):
+            det = {}
+        reg = dict(linhas[aid])          # dados do relatório (agente, tempos, canal...)
+        reg.update({k: v for k, v in det.items() if v not in (None, "", [])})
+        reg["id_atendimento"] = aid
+        reg["_fonte"] = "relAtAnalitico+atendimento"
+        registros.append(reg)
+        if i % 100 == 0:
+            print(f"     {i}/{len(ids)}")
+        time.sleep(0.3)
+    arq = pasta / f"{d}.json"
+    tmp = arq.with_suffix(".tmp")
+    tmp.write_text(json.dumps(registros, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(arq)
+    print(f"  {d}: {len(registros)} registros (por atendimento)")
+    return len(registros)
+
+
+def cmd_por_atendimento(a):
+    cfg = config()
+    s = sessao(cfg)
+    falhas_arq = DADOS / "dias_com_falha.txt"
+    dias = a.data or []
+    if not dias and falhas_arq.exists():
+        dias = [l.split()[-1] for l in falhas_arq.read_text(encoding="utf-8").split() if l.strip() and l[0].isdigit()]
+    if not dias:
+        sys.exit("Informe --data AAAA-MM-DD (ou rode depois de uma extração que deixou dias pendentes).")
+    pasta = DADOS / "raw" / "attendance_detail"
+    pasta.mkdir(parents=True, exist_ok=True)
+    restantes = []
+    for d in dias:
+        try:
+            baixar_dia_por_atendimento(s, cfg, pasta, d)
+        except Exception as e:
+            print(f"  {d}: FALHOU também por atendimento ({str(e)[:160]})")
+            restantes.append(d)
+    if restantes:
+        falhas_arq.write_text("".join(f"attendance_detail {d}\n" for d in restantes), encoding="utf-8")
+    elif falhas_arq.exists() and not a.data:
+        falhas_arq.unlink()
+    print("Pronto. Rode 'importar' para atualizar o banco.")
 
 
 def cmd_diagnosticar(a):
@@ -425,6 +527,10 @@ def main():
     s0 = sub.add_parser("diagnosticar", help="testa versões da API e formas de autenticação")
     s0.add_argument("--data", default=(dt.date.today() - dt.timedelta(days=3)).isoformat(), help="AAAA-MM-DD")
     s0.set_defaults(f=cmd_diagnosticar)
+
+    s4 = sub.add_parser("por-atendimento", help="busca dias grandes atendimento por atendimento (plano B)")
+    s4.add_argument("--data", nargs="+", help="AAAA-MM-DD (padrão: dias de dados/dias_com_falha.txt)")
+    s4.set_defaults(f=cmd_por_atendimento)
 
     s3 = sub.add_parser("midias", help="baixa anexos (imagens, áudios, documentos) citados nas mensagens")
     s3.set_defaults(f=cmd_midias)

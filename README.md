@@ -83,6 +83,19 @@ tar czf backup-matrix-$(date +%F).tar.gz dados/            # backup
 
 ---
 
+## Telefonia (gravações de ligações)
+
+O mesmo sistema também guarda as ligações do painel de telefonia (SmartTalk / Voice & Bots). A lista vem da API `restRastreabilidade.php`, e as gravações (MP3) vêm de `/public/gravacoes/`.
+
+1. No `.env`, preencha `TEL_URL` (ex.: `https://17546.talk.matrixdobrasil.ai`) e `TEL_TOKEN` (Configurações do painel de telefonia).
+2. Extraia, baixe as gravações e monte o banco:
+   ```bash
+   docker compose run -d --name telefonia extrator tel-tudo --inicio 2026-10-01
+   docker logs -f telefonia
+   ```
+   Comandos separados: `tel-extrair --inicio ...`, `tel-audios`, `tel-importar`. Todos podem ser retomados.
+3. No site, a aba **Ligações** busca por telefone do cliente, ramal, período, tipo (entrada/saída) e resultado, e toca ou baixa as gravações. A tela de cada conversa do WhatsApp tem o link "Ver ligações deste telefone".
+
 ## Busca
 - **Texto das conversas:** procura palavras pelo começo e ignora acentos (`cancel` → "cancelamento", `roca` → "roça"). Use aspas para a frase exata: `"segunda via"`.
 - **Telefone / protocolo / nome / CPF / e-mail:** o telefone pode ir com ou sem máscara.

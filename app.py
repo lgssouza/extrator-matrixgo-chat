@@ -31,6 +31,8 @@ if env.exists():
 DADOS = Path(os.environ.get("DADOS_DIR", BASE_DIR / "dados"))
 DB = DADOS / "atendimentos.db"
 MIDIAS = DADOS / "midias"
+DB_LIG = DADOS / "ligacoes.db"
+AUDIOS = DADOS / "telefonia" / "audios"
 USUARIO = os.environ.get("APP_USUARIO", "admin")
 SENHA = os.environ.get("APP_SENHA", "")
 POR_PAGINA = 50
@@ -291,6 +293,73 @@ def atendimento(aid):
     return render_template_string(TPL_BASE, conteudo=html, titulo=f"Atendimento {a['protocolo'] or a['id']}", logado=True)
 
 
+def db_lig():
+    if "db_lig" not in g:
+        if not DB_LIG.exists():
+            return None
+        g.db_lig = sqlite3.connect(f"file:{DB_LIG}?mode=ro", uri=True)
+        g.db_lig.row_factory = sqlite3.Row
+    return g.db_lig
+
+
+@app.teardown_appcontext
+def fechar_lig(_):
+    d = g.pop("db_lig", None)
+    if d:
+        d.close()
+
+
+def fmt_dur(seg):
+    seg = int(seg or 0)
+    return f"{seg // 3600}:{seg % 3600 // 60:02d}:{seg % 60:02d}" if seg >= 3600 else f"{seg // 60}:{seg % 60:02d}"
+
+
+app.jinja_env.filters["dur"] = fmt_dur
+
+
+@app.route("/ligacoes")
+@login_obrigatorio
+def ligacoes():
+    c = db_lig()
+    if c is None:
+        html = '<div class="card">Banco de ligações ainda não gerado. Rode: <code>python telefonia.py tudo --inicio 2026-10-01</code></div>'
+        return render_template_string(TPL_BASE, conteudo=html, titulo="Ligações", logado=True)
+    a = request.args
+    where, args = [], []
+    num = re.sub(r"\D", "", a.get("numero", ""))
+    if num:
+        chave = num[-8:]  # ignora 55/DDD/9º dígito na comparação
+        where.append("(origem LIKE ? OR destino LIKE ?)"); args += [f"%{chave}%", f"%{chave}%"]
+    for campo, col in (("tipo", "tipo"), ("resultado", "resultado"), ("ramal", "origem")):
+        if a.get(campo):
+            where.append(f"{col} = ?"); args.append(a.get(campo))
+    if a.get("de"):
+        where.append("data >= ?"); args.append(a.get("de"))
+    if a.get("ate"):
+        where.append("data <= ?"); args.append(a.get("ate") + " 23:59:59")
+    if a.get("audio") == "1":
+        where.append("seg_falados > 0 AND tem_audio = 1")
+    w = ("WHERE " + " AND ".join(where)) if where else ""
+    pagina = max(int(a.get("p", 1) or 1), 1)
+    total = c.execute(f"SELECT count(*) FROM ligacoes {w}", args).fetchone()[0]
+    rows = c.execute(f"SELECT * FROM ligacoes {w} ORDER BY data DESC LIMIT ? OFFSET ?",
+                     args + [POR_PAGINA, (pagina - 1) * POR_PAGINA]).fetchall()
+    stats = c.execute("SELECT count(*) n, min(data) ini, max(data) fim, sum(seg_falados) seg FROM ligacoes").fetchone()
+    resultados = [r[0] for r in c.execute("SELECT DISTINCT resultado FROM ligacoes WHERE resultado<>'' ORDER BY 1")]
+    tipos = [r[0] for r in c.execute("SELECT DISTINCT tipo FROM ligacoes WHERE tipo<>'' ORDER BY 1")]
+    args_sem_p = {k: v for k, v in a.items() if k != "p"}
+    html = render_template_string(TPL_LIG, rows=rows, total=total, pagina=pagina, a=a, stats=stats,
+                                  resultados=resultados, tipos=tipos, args_sem_p=args_sem_p,
+                                  paginas=(total + POR_PAGINA - 1) // POR_PAGINA)
+    return render_template_string(TPL_BASE, conteudo=html, titulo="Ligações", logado=True)
+
+
+@app.route("/gravacao/<path:nome>")
+@login_obrigatorio
+def gravacao(nome):
+    return send_from_directory(AUDIOS, nome, mimetype="audio/mpeg")
+
+
 @app.route("/midia/<path:nome>")
 @login_obrigatorio
 def midia(nome):
@@ -334,7 +403,7 @@ pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:aut
 @media(max-width:760px){.grid,.grid2,dl{grid-template-columns:1fr}.b{max-width:92%}.hide-m{display:none}}
 @media print{header,form,.noprint{display:none}main{padding:0}.card{border:0}}
 </style></head><body>
-<header><a class="t" href="/">Histórico de Atendimentos</a><span class="mut" style="color:#9fd6cf">backup WhatsApp · Matrix</span><span class="sp"></span>{% if logado %}<a href="/sair">Sair</a>{% endif %}</header>
+<header><a class="t" href="/">Histórico de Atendimentos</a><span class="mut" style="color:#9fd6cf">backup WhatsApp e telefonia · Matrix</span><span class="sp"></span>{% if logado %}<a href="/">Conversas</a><a href="/ligacoes">Ligações</a><a href="/sair">Sair</a>{% endif %}</header>
 <main>{{conteudo|safe}}</main></body></html>"""
 
 TPL_LOGIN = """<div class="card" style="max-width:360px;margin:60px auto">
@@ -385,9 +454,36 @@ TPL_ATEND = """<p class="noprint"><a href="javascript:history.back()">← voltar
 {% elif x.video %}<video controls preload="none" src="{{x.href}}" style="max-width:300px;display:block"></video>{% endif %}
 <a class="ax" href="{{x.href}}" target="_blank" rel="noopener">📎 {{x.nome}}{% if not x.local %} <span class="mut">(link original Matrix)</span>{% endif %}</a>{% endfor %}
 <div class="d">{{m.data|data}}</div></div>{% else %}<p class="mut">Nenhuma mensagem neste registro.</p>{% endfor %}</div>
+{% if a.telefone %}<p class="noprint" style="margin-top:12px"><a href="/ligacoes?numero={{a.telefone}}">📞 Ver ligações deste telefone</a></p>{% endif %}
 {% if outros %}<div class="card noprint" style="margin-top:16px"><b>Outros atendimentos deste telefone</b><table>{% for o in outros %}
 <tr class="l" onclick="location.href='/atendimento/{{o.id|urlencode}}'"><td>{{o.data_inicio|data}}</td><td>{{o.protocolo}}</td><td>{{o.status}}</td></tr>{% endfor %}</table></div>{% endif %}
 <details class="card noprint"><summary>Ver registro original (JSON da API)</summary><pre>{{raw}}</pre></details>"""
+
+TPL_LIG = """<div class="card stats"><div><b>{{'{:,}'.format(stats.n or 0).replace(',','.')}}</b><span class="mut">ligações</span></div>
+<div><b>{{(stats.seg or 0)|dur}}</b><span class="mut">horas faladas</span></div>
+<div><b>{{stats.ini|data}} → {{stats.fim|data}}</b><span class="mut">período</span></div></div>
+<form class="card" method="get">
+<div class="grid">
+ <div><label>Telefone do cliente</label><input class="w" name="numero" value="{{a.numero or ''}}" placeholder="ex.: 35999998888"></div>
+ <div><label>Ramal (origem)</label><input class="w" name="ramal" value="{{a.ramal or ''}}" placeholder="ex.: 4002"></div>
+ <div><label>De</label><input class="w" type="date" name="de" value="{{a.de or ''}}"></div>
+ <div><label>Até</label><input class="w" type="date" name="ate" value="{{a.ate or ''}}"></div>
+</div>
+<div class="grid2" style="grid-template-columns:1fr 1fr 1fr auto">
+ <div><label>Tipo</label><select class="w" name="tipo"><option value="">Todos</option>{% for x in tipos %}<option {% if a.tipo==x %}selected{% endif %}>{{x}}</option>{% endfor %}</select></div>
+ <div><label>Resultado</label><select class="w" name="resultado"><option value="">Todos</option>{% for x in resultados %}<option {% if a.resultado==x %}selected{% endif %}>{{x}}</option>{% endfor %}</select></div>
+ <div style="align-self:end"><label><input type="checkbox" name="audio" value="1" {% if a.audio=='1' %}checked{% endif %}> só com conversa gravada</label></div>
+ <div style="align-self:end;display:flex;gap:8px"><button>Buscar</button><a href="/ligacoes"><button type="button" class="sec">Limpar</button></a></div>
+</div></form>
+<div class="card"><div class="mut" style="margin-bottom:8px">{{total}} ligação(ões)</div>
+<table><tr><th>Data</th><th>Origem → Destino</th><th class="hide-m">Tipo</th><th class="hide-m">Resultado</th><th>Falado</th><th>Gravação</th></tr>
+{% for r in rows %}<tr><td style="white-space:nowrap">{{r.data|data}}</td>
+<td>{{r.origem|fone}} → {{r.destino|fone}}{% if r.agente %}<div class="mut">{{r.agente}}</div>{% endif %}</td>
+<td class="hide-m">{{r.tipo}}</td><td class="hide-m">{{r.resultado}}</td><td>{{r.seg_falados|dur}}</td>
+<td>{% if r.tem_audio %}<audio controls preload="none" src="/gravacao/{{r.arquivo}}.mp3" style="height:32px;max-width:260px"></audio>
+<a href="/gravacao/{{r.arquivo}}.mp3" download title="baixar">⬇</a>{% else %}<span class="mut">—</span>{% endif %}</td></tr>{% endfor %}</table>
+{% if paginas>1 %}<div class="pag" style="margin-top:12px">{% for p in range(1, paginas+1) %}{% if p==pagina %}<span>{{p}}</span>{% elif p<=3 or p>paginas-2 or (p-pagina)|abs<3 %}<a href="?{{args_sem_p|urlencode}}&p={{p}}">{{p}}</a>{% elif p==4 or p==paginas-2 %}…{% endif %}{% endfor %}</div>{% endif %}
+</div>"""
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORTA", 8000)), debug=False)

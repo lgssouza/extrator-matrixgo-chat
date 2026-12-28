@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends tzdata curl \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py extrator.py importar.py entrypoint.sh ./
+COPY app.py extrator.py importar.py telefonia.py entrypoint.sh ./
 RUN chmod +x entrypoint.sh && mkdir -p /app/dados && chown -R app:app /app
 
 USER app

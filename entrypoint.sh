@@ -15,6 +15,8 @@ case "$cmd" in
     exec python extrator.py "$cmd" "$@" ;;
   importar)
     exec python importar.py ;;
+  tel-extrair|tel-audios|tel-importar|tel-tudo)
+    exec python telefonia.py "${cmd#tel-}" "$@" ;;
   tudo)
     python extrator.py extrair "$@"
     python extrator.py midias
